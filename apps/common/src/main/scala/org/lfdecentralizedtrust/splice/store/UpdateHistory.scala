@@ -1121,13 +1121,15 @@ class UpdateHistory(
       exercises <- queryExerciseEvents(rows.map(_.rowId))
     } yield {
       rows.map { row =>
+        val (response, rawData) = decodeTransaction(
+          row,
+          creates.getOrElse(row.rowId, Seq.empty),
+          exercises.getOrElse(row.rowId, Seq.empty),
+        )
         TreeUpdateWithMigrationId(
-          decodeTransaction(
-            row,
-            creates.getOrElse(row.rowId, Seq.empty),
-            exercises.getOrElse(row.rowId, Seq.empty),
-          ),
+          response,
           row.migrationId,
+          rawProtobufJsonEventData = rawData,
         )
       }
     }
@@ -1176,7 +1178,10 @@ class UpdateHistory(
           "getAssignmentUpdates",
         )
     } yield {
-      rows.map { row => TreeUpdateWithMigrationId(decodeAssignment(row), row.migrationId) }
+      rows.map { row =>
+        val (response, rawData) = decodeAssignment(row)
+        TreeUpdateWithMigrationId(response, row.migrationId, rawProtobufJsonEventData = rawData)
+      }
     }
   }
 
@@ -1344,11 +1349,11 @@ class UpdateHistory(
         )
     } yield {
       rows.map { row =>
+        val (response, rawData) = decodeImportTransaction(row)
         TreeUpdateWithMigrationId(
-          decodeImportTransaction(
-            row
-          ),
+          response,
           row.migrationId,
+          rawProtobufJsonEventData = rawData,
         )
       }
     }
@@ -1386,13 +1391,15 @@ class UpdateHistory(
       exercises <- queryExerciseEvents(rows.map(_.rowId))
     } yield {
       rows.map { row =>
+        val (response, rawData) = decodeTransaction(
+          row,
+          creates.getOrElse(row.rowId, Seq.empty),
+          exercises.getOrElse(row.rowId, Seq.empty),
+        )
         TreeUpdateWithMigrationId(
-          decodeTransaction(
-            row,
-            creates.getOrElse(row.rowId, Seq.empty),
-            exercises.getOrElse(row.rowId, Seq.empty),
-          ),
+          response,
           row.migrationId,
+          rawProtobufJsonEventData = rawData,
         )
       }.headOption
     }
@@ -1515,12 +1522,11 @@ class UpdateHistory(
     */
   private def decodeImportTransaction(
       updateRow: SelectFromImportUpdates
-  ): UpdateHistoryResponse = {
+  ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
     // We don't use any prefix so that we can use an index on contract ids when fetching import updates.
     val updateId = updateRow.contractId
     val eventNodeId = 0
-    // The prefix needs to be preserved, because we're relying on it to determine whether a given update
-    // was an import update.
+    // ...existing code...
     val workflowId = s"${IMPORT_ACS_WORKFLOW_ID_PREFIX}-${updateId}"
     // Command id and participant offset are not included in API responses,
     // but we're making them consistent anyway.
@@ -1550,7 +1556,7 @@ class UpdateHistory(
       /*representativePackageId = */ updateRow.templatePackageId,
     )
 
-    UpdateHistoryResponse(
+    val response = UpdateHistoryResponse(
       update = TransactionTreeUpdate(
         new Transaction(
           /*updateId = */ updateId,
@@ -1567,15 +1573,27 @@ class UpdateHistory(
       ),
       synchronizerId = SynchronizerId.tryFromString(updateRow.synchronizerId),
     )
+
+    val rawData = Map(
+      eventNodeId -> RawProtobufJsonEventData(createArguments = Some(updateRow.createArguments))
+    )
+    (response, rawData)
   }
 
   private def decodeTransaction(
       updateRow: SelectFromTransactions,
       createRows: Seq[SelectFromCreateEvents],
       exerciseRows: Seq[SelectFromExerciseEvents],
-  ): UpdateHistoryResponse = {
+  ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
 
     val createEvents = createRows.map(_.toCreatedEvent.event)
+
+    val createRawData: Map[Int, RawProtobufJsonEventData] = createRows.map { row =>
+      EventId.nodeIdFromEventId(row.eventId) -> RawProtobufJsonEventData(
+        createArguments = Some(row.createArguments)
+      )
+    }.toMap
+
     // TODO(#640) - remove this conversion as it's costly
     val nodesWithChildren = exerciseRows
       .map(exercise =>
@@ -1613,9 +1631,17 @@ class UpdateHistory(
         /*acsDelta = */ false,
       )
     }
+
+    val exerciseRawData: Map[Int, RawProtobufJsonEventData] = exerciseRows.map { row =>
+      EventId.nodeIdFromEventId(row.eventId) -> RawProtobufJsonEventData(
+        choiceArgument = Some(row.argument),
+        exerciseResult = Some(row.result),
+      )
+    }.toMap
+
     val events: Seq[Event] = (createEvents ++ exerciseEvents).sortBy(_.getNodeId)
 
-    UpdateHistoryResponse(
+    val response = UpdateHistoryResponse(
       update = TransactionTreeUpdate(
         new Transaction(
           /*updateId = */ updateRow.updateId,
@@ -1632,12 +1658,15 @@ class UpdateHistory(
       ),
       synchronizerId = SynchronizerId.tryFromString(updateRow.synchronizerId),
     )
+
+    (response, createRawData ++ exerciseRawData)
   }
 
   private def decodeAssignment(
       row: SelectFromAssignments
-  ): UpdateHistoryResponse = {
-    UpdateHistoryResponse(
+  ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
+    val nodeId = EventId.nodeIdFromEventId(row.eventId)
+    val response = UpdateHistoryResponse(
       ReassignmentUpdate(
         Reassignment[Assign](
           updateId = row.updateId,
@@ -1651,7 +1680,7 @@ class UpdateHistory(
             createdEvent = new CreatedEvent(
               /*witnessParties = */ java.util.Collections.emptyList(),
               /*offset = */ 0, // not populated
-              /*nodeId = */ EventId.nodeIdFromEventId(row.eventId),
+              /*nodeId = */ nodeId,
               /*templateId = */ tid(
                 row.templatePackageId,
                 row.templateModuleName,
@@ -1676,6 +1705,10 @@ class UpdateHistory(
       ),
       row.synchronizerId,
     )
+    val rawData = Map(
+      nodeId -> RawProtobufJsonEventData(createArguments = Some(row.createArguments))
+    )
+    (response, rawData)
   }
 
   private def decodeUnassignment(
@@ -2625,9 +2658,23 @@ object TimestampWithMigrationId {
     Ordering.by(x => (x.migrationId, x.timestamp))
 }
 
+/** Raw protobuf-JSON strings from the database for a single event.
+  * Used to skip unnecessary deserialization/serialization roundtrips
+  * when serving ProtobufJson-encoded responses.
+  */
+final case class RawProtobufJsonEventData(
+    createArguments: Option[String] = None,
+    choiceArgument: Option[String] = None,
+    exerciseResult: Option[String] = None,
+)
+
 final case class TreeUpdateWithMigrationId(
     update: UpdateHistory.UpdateHistoryResponse,
     migrationId: Long,
+    // Raw protobuf-JSON strings from the DB, keyed by event node ID.
+    // When available, ProtobufJsonScanHttpEncodings can use these directly
+    // instead of deserializing and re-serializing javaapi.data.Value objects.
+    rawProtobufJsonEventData: Map[Int, RawProtobufJsonEventData] = Map.empty,
 )
 
 object TreeUpdateWithMigrationId {
