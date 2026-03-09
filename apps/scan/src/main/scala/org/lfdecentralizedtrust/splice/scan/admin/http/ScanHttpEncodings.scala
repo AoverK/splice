@@ -21,6 +21,7 @@ import org.lfdecentralizedtrust.splice.scan.store.db.DbScanVerdictStore.{
   VerdictT,
 }
 import org.lfdecentralizedtrust.splice.store.{RawProtobufJsonEventData, TreeUpdateWithMigrationId}
+import org.lfdecentralizedtrust.splice.store.UpdateHistory
 import org.lfdecentralizedtrust.splice.store.UpdateHistory.UpdateHistoryResponse
 import org.lfdecentralizedtrust.splice.util.{Codec, Contract, EventId, LegacyOffset, Trees}
 
@@ -519,6 +520,20 @@ object ScanHttpEncodings {
       mediatorGroup = verdict.mediatorGroup,
       transactionViews = txViews,
     )
+  }
+
+  /** Returns the appropriate value deserializer for the given encoding.
+    * For ProtobufJson, returns None (skips the costly deserialization since
+    * the raw DB strings are passed through directly).
+    * For CompactJson, returns the real deserializer wrapped in Some since re-encoding is needed.
+    */
+  def valueDeserializerFor(
+      encoding: definitions.DamlValueEncoding
+  ): String => Option[javaApi.Value] = encoding match {
+    case definitions.DamlValueEncoding.members.ProtobufJson =>
+      UpdateHistory.noValueDeserialization
+    case definitions.DamlValueEncoding.members.CompactJson =>
+      UpdateHistory.deserializeValue
   }
 
   def encodeUpdate(

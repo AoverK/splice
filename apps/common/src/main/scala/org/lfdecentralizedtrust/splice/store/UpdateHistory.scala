@@ -7,6 +7,7 @@ import cats.data.{NonEmptyList, OptionT}
 import cats.syntax.semigroup.*
 import com.daml.ledger.api.v2.TraceContextOuterClass
 import com.daml.ledger.javaapi.data.codegen.{ContractId, DamlRecord}
+import com.daml.ledger.javaapi.{data as javaApi}
 import com.daml.ledger.javaapi.data.{CreatedEvent, Event, ExercisedEvent, Identifier, Transaction}
 import com.daml.metrics.api.MetricsContext
 import com.google.protobuf.ByteString
@@ -1090,6 +1091,7 @@ class UpdateHistory(
       filters: NonEmptyList[SQLActionBuilder],
       orderBy: SQLActionBuilder,
       limit: Limit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
     def makeSubQuery(afterFilter: SQLActionBuilder): SQLActionBuilderChain = {
       sql"""
@@ -1125,6 +1127,7 @@ class UpdateHistory(
           row,
           creates.getOrElse(row.rowId, Seq.empty),
           exercises.getOrElse(row.rowId, Seq.empty),
+          valueDeserializer,
         )
         TreeUpdateWithMigrationId(
           response,
@@ -1139,6 +1142,7 @@ class UpdateHistory(
       filters: NonEmptyList[SQLActionBuilder],
       orderBy: SQLActionBuilder,
       limit: Limit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
 
     def makeSubQuery(afterFilter: SQLActionBuilder): SQLActionBuilderChain = {
@@ -1179,7 +1183,7 @@ class UpdateHistory(
         )
     } yield {
       rows.map { row =>
-        val (response, rawData) = decodeAssignment(row)
+        val (response, rawData) = decodeAssignment(row, valueDeserializer)
         TreeUpdateWithMigrationId(response, row.migrationId, rawProtobufJsonEventData = rawData)
       }
     }
@@ -1225,12 +1229,13 @@ class UpdateHistory(
   def getUpdatesWithoutImportUpdates(
       afterO: Option[(Long, CantonTimestamp)],
       limit: Limit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
     val filters = afterFilters(afterO, includeImportUpdates = false)
     val orderBy = sql"migration_id, record_time, domain_id"
     for {
-      txs <- getTxUpdates(filters, orderBy, limit)
-      assignments <- getAssignmentUpdates(filters, orderBy, limit)
+      txs <- getTxUpdates(filters, orderBy, limit, valueDeserializer)
+      assignments <- getAssignmentUpdates(filters, orderBy, limit, valueDeserializer)
       unassignments <- getUnassignmentUpdates(filters, orderBy, limit)
     } yield {
       (txs ++ assignments ++ unassignments).sorted.take(limit.limit)
@@ -1256,14 +1261,15 @@ class UpdateHistory(
   def getAllUpdates(
       afterO: Option[(Long, CantonTimestamp)],
       limit: PageLimit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
     val filters = afterFilters(afterO, includeImportUpdates = true)
     // With import updates, we have to include the update id to get a deterministic order.
     // We don't have an index for this order, but this is only used in test code and deprecated scan endpoints.
     val orderBy = sql"migration_id, record_time, domain_id, update_id"
     for {
-      txs <- getTxUpdates(filters, orderBy, limit)
-      assignments <- getAssignmentUpdates(filters, orderBy, limit)
+      txs <- getTxUpdates(filters, orderBy, limit, valueDeserializer)
+      assignments <- getAssignmentUpdates(filters, orderBy, limit, valueDeserializer)
       unassignments <- getUnassignmentUpdates(filters, orderBy, limit)
     } yield {
       (txs ++ assignments ++ unassignments).sorted.take(limit.limit)
@@ -1276,12 +1282,13 @@ class UpdateHistory(
       beforeRecordTime: CantonTimestamp,
       atOrAfterRecordTime: Option[CantonTimestamp],
       limit: PageLimit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
     val filters = beforeFilters(migrationId, synchronizerId, beforeRecordTime, atOrAfterRecordTime)
     val orderBy = sql"record_time desc"
     for {
-      txs <- getTxUpdates(filters, orderBy, limit)
-      assignments <- getAssignmentUpdates(filters, orderBy, limit)
+      txs <- getTxUpdates(filters, orderBy, limit, valueDeserializer)
+      assignments <- getAssignmentUpdates(filters, orderBy, limit, valueDeserializer)
       unassignments <- getUnassignmentUpdates(filters, orderBy, limit)
     } yield {
       (txs ++ assignments ++ unassignments).sorted.reverse.take(limit.limit)
@@ -1307,6 +1314,7 @@ class UpdateHistory(
       migrationId: Long,
       afterUpdateId: String,
       limit: PageLimit,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Seq[TreeUpdateWithMigrationId]] = {
     val query =
       sql"""
@@ -1349,7 +1357,7 @@ class UpdateHistory(
         )
     } yield {
       rows.map { row =>
-        val (response, rawData) = decodeImportTransaction(row)
+        val (response, rawData) = decodeImportTransaction(row, valueDeserializer)
         TreeUpdateWithMigrationId(
           response,
           row.migrationId,
@@ -1360,7 +1368,8 @@ class UpdateHistory(
   }
 
   def getUpdate(
-      updateId: String
+      updateId: String,
+      valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue,
   )(implicit tc: TraceContext): Future[Option[TreeUpdateWithMigrationId]] = {
     val safeUpdateId = lengthLimited(updateId)
     val query =
@@ -1395,6 +1404,7 @@ class UpdateHistory(
           row,
           creates.getOrElse(row.rowId, Seq.empty),
           exercises.getOrElse(row.rowId, Seq.empty),
+          valueDeserializer,
         )
         TreeUpdateWithMigrationId(
           response,
@@ -1521,7 +1531,8 @@ class UpdateHistory(
     * warnings until all SV nodes have deployed the new version.
     */
   private def decodeImportTransaction(
-      updateRow: SelectFromImportUpdates
+      updateRow: SelectFromImportUpdates,
+      valueDeserializer: String => Option[javaApi.Value],
   ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
     // We don't use any prefix so that we can use an index on contract ids when fetching import updates.
     val updateId = updateRow.contractId
@@ -1544,11 +1555,13 @@ class UpdateHistory(
       ),
       /* packageName = */ updateRow.packageName,
       /*contractId = */ updateRow.contractId,
-      /*arguments = */ ProtobufCodec.deserializeValue(updateRow.createArguments).asRecord().get(),
+      /*arguments = */ valueDeserializer(updateRow.createArguments)
+        .map(_.asRecord().get())
+        .getOrElse(UpdateHistory.emptyRecord),
       /*createdEventBlob = */ ByteString.EMPTY,
       /*interfaceViews = */ java.util.Collections.emptyMap(),
       /*failedInterfaceViews = */ java.util.Collections.emptyMap(),
-      /*contractKey = */ updateRow.contractKey.map(ProtobufCodec.deserializeValue).toJava,
+      /*contractKey = */ updateRow.contractKey.flatMap(valueDeserializer).toJava,
       /*signatories = */ updateRow.signatories.getOrElse(missingStringSeq).asJava,
       /*observers = */ updateRow.observers.getOrElse(missingStringSeq).asJava,
       /*createdAt = */ updateRow.createdAt.toInstant,
@@ -1584,9 +1597,10 @@ class UpdateHistory(
       updateRow: SelectFromTransactions,
       createRows: Seq[SelectFromCreateEvents],
       exerciseRows: Seq[SelectFromExerciseEvents],
+      valueDeserializer: String => Option[javaApi.Value],
   ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
 
-    val createEvents = createRows.map(_.toCreatedEvent.event)
+    val createEvents = createRows.map(_.toCreatedEvent(valueDeserializer).event)
 
     val createRawData: Map[Int, RawProtobufJsonEventData] = createRows.map { row =>
       EventId.nodeIdFromEventId(row.eventId) -> RawProtobufJsonEventData(
@@ -1620,13 +1634,13 @@ class UpdateHistory(
         ).toJava,
         /*contractId = */ row.contractId,
         /*choice = */ row.choice,
-        /*choiceArgument = */ ProtobufCodec.deserializeValue(row.argument),
+        /*choiceArgument = */ valueDeserializer(row.argument).getOrElse(UpdateHistory.emptyRecord),
         /*actingParties = */ row.actingParties.getOrElse(missingStringSeq).asJava,
         /*consuming = */ row.consuming,
         /*lastDescendedNodeId = */ Integer.valueOf(
           EventId.lastDescendedNodeFromChildNodeIds(nodeId, nodesWithChildren)
         ),
-        /*exerciseResult = */ ProtobufCodec.deserializeValue(row.result),
+        /*exerciseResult = */ valueDeserializer(row.result).getOrElse(UpdateHistory.emptyRecord),
         /*implementedInterfaces = */ java.util.Collections.emptyList(),
         /*acsDelta = */ false,
       )
@@ -1663,7 +1677,8 @@ class UpdateHistory(
   }
 
   private def decodeAssignment(
-      row: SelectFromAssignments
+      row: SelectFromAssignments,
+      valueDeserializer: String => Option[javaApi.Value],
   ): (UpdateHistoryResponse, Map[Int, RawProtobufJsonEventData]) = {
     val nodeId = EventId.nodeIdFromEventId(row.eventId)
     val response = UpdateHistoryResponse(
@@ -1688,7 +1703,9 @@ class UpdateHistory(
               ),
               /*packageName = */ row.packageName,
               /*contractId = */ row.contractId,
-              /*arguments = */ ProtobufCodec.deserializeValue(row.createArguments).asRecord().get(),
+              /*arguments = */ valueDeserializer(row.createArguments)
+                .map(_.asRecord().get())
+                .getOrElse(UpdateHistory.emptyRecord),
               /*createdEventBlob = */ ByteString.EMPTY,
               /*interfaceViews = */ java.util.Collections.emptyMap(),
               /*failedInterfaceViews = */ java.util.Collections.emptyMap(),
@@ -2391,6 +2408,20 @@ class UpdateHistory(
 
 object UpdateHistory {
 
+  /** A value deserializer that skips deserialization entirely.
+    * Use this when the deserialized Value objects are not needed (e.g., when serving
+    * ProtobufJson-encoded responses where the raw DB strings are passed through directly).
+    */
+  val noValueDeserialization: String => Option[javaApi.Value] = _ => None
+
+  /** The default value deserializer that performs real protobuf JSON deserialization. */
+  val deserializeValue: String => Option[javaApi.Value] = s =>
+    Some(ProtobufCodec.deserializeValue(s))
+
+  /** Provides a dummy empty DamlRecord when deserialization is skipped. */
+  private[store] val emptyRecord: javaApi.DamlRecord =
+    new javaApi.DamlRecord(new java.util.ArrayList[javaApi.DamlRecord.Field]())
+
   // Separate method so we can use this without a full UpdateHistory instance.
   // Since we're interested in the highest known migration id, we don't need to filter by anything
   // (store ID, participant ID, etc. are not even known at the time we want to call this).
@@ -2489,7 +2520,7 @@ object UpdateHistory {
         companion: Contract.Companion.Template[TCId, T]
     ): Contract[TCId, T] = {
       Contract
-        .fromCreatedEvent(companion)(this.toCreatedEvent.event)
+        .fromCreatedEvent(companion)(this.toCreatedEvent().event)
         .getOrElse(
           throw new IllegalStateException(
             s"Stored a contract that cannot be decoded as ${companion.TEMPLATE_ID}: $this"
@@ -2497,7 +2528,9 @@ object UpdateHistory {
         )
     }
 
-    def toCreatedEvent: SpliceCreatedEvent = {
+    def toCreatedEvent(
+        valueDeserializer: String => Option[javaApi.Value] = UpdateHistory.deserializeValue
+    ): SpliceCreatedEvent = {
       SpliceCreatedEvent(
         eventId,
         new CreatedEvent(
@@ -2511,11 +2544,13 @@ object UpdateHistory {
           ),
           /* packageName = */ packageName,
           /*contractId = */ contractId,
-          /*arguments = */ ProtobufCodec.deserializeValue(createArguments).asRecord().get(),
+          /*arguments = */ valueDeserializer(createArguments)
+            .map(_.asRecord().get())
+            .getOrElse(UpdateHistory.emptyRecord),
           /*createdEventBlob = */ ByteString.EMPTY,
           /*interfaceViews = */ java.util.Collections.emptyMap(),
           /*failedInterfaceViews = */ java.util.Collections.emptyMap(),
-          /*contractKey = */ contractKey.map(ProtobufCodec.deserializeValue).toJava,
+          /*contractKey = */ contractKey.flatMap(valueDeserializer).toJava,
           /*signatories = */ signatories.getOrElse(missingStringSeq).asJava,
           /*observers = */ observers.getOrElse(missingStringSeq).asJava,
           /*createdAt = */ createdAt.toInstant,
